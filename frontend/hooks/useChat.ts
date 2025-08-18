@@ -7,15 +7,16 @@ import type { SocialProfile } from '~backend/social/types'
 
 export function useChat(threadId: string | null) {
   const [replyTo, setReplyTo] = useState<Message | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
   const queryClient = useQueryClient()
   const { toast } = useToast()
 
   // Fetch messages for the thread
   const { data: messages = [], isLoading: messagesLoading } = useQuery({
-    queryKey: ['messages', threadId],
+    queryKey: ['messages', threadId, searchQuery],
     queryFn: async () => {
       if (!threadId) return []
-      const res = await backend.messenger.listMessages({ threadId });
+      const res = await backend.messenger.listMessages({ threadId, search: searchQuery });
       return res.messages;
     },
     enabled: !!threadId,
@@ -178,5 +179,7 @@ export function useChat(threadId: string | null) {
     markRead,
     getReadBy,
     isSending: sendMessageMutation.isPending,
+    searchQuery,
+    setSearchQuery,
   }
 }

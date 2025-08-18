@@ -1,5 +1,5 @@
 import React, { useState, useRef } from 'react'
-import { Send, Paperclip, Smile, MoreVertical, Reply, Edit, Trash, Info, Phone, Video, Eye } from 'lucide-react'
+import { Send, Paperclip, Smile, MoreVertical, Reply, Edit, Trash, Info, Phone, Video, Eye, Search } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
@@ -18,55 +18,7 @@ interface ChatViewProps {
 }
 
 const ChatView = () => {
-  const [isRecording, setIsRecording] = useState(false);
-  const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-
-  const startRecording = async () => {
-    setIsRecording(true);
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const mediaRecorder = new MediaRecorder(stream);
-    mediaRecorderRef.current = mediaRecorder;
-
-    const chunks: BlobPart[] = [];
-    mediaRecorder.ondataavailable = (event) => chunks.push(event.data);
-
-    mediaRecorder.onstop = () => {
-      const blob = new Blob(chunks, { type: 'audio/ogg; codecs=opus' });
-      setAudioBlob(blob);
-    };
-
-    mediaRecorder.start();
-  };
-
-  const stopRecording = () => {
-    setIsRecording(false);
-    mediaRecorderRef.current?.stop();
-  };
-
-  const sendAudioMessage = async () => {
-    if (!audioBlob) return;
-    
-    const formData = new FormData();
-    formData.append('audio', audioBlob, 'voice-message.ogg');
-    
-    try {
-      const response = await fetch('/api/messenger/message/upload', {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (!response.ok) {
-        throw new Error('Audio upload failed');
-      }
-
-      const result = await response.json();
-      console.log('Audio uploaded successfully:', result);
-    } catch (error) {
-      console.error('Error uploading audio:', error);
-    }
-  };
+  const { searchQuery, setSearchQuery } = useChat(threadId);
 
   return (
     <div className="flex flex-col h-full bg-gradient-to-b from-gray-900 to-purple-900/30 text-gray-200">
@@ -87,7 +39,16 @@ const ChatView = () => {
             )}
           </div>
         </div>
-        <div className="flex items-center space-x-1">
+        <div className="flex items-center space-x-2">
+          <div className="relative">
+            <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+            <Input
+              placeholder="Search..."
+              className="pl-8 bg-gray-800 border-gray-700 h-8"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          </div>
           {otherMember && (
             <>
               <Button variant="ghost" size="sm" onClick={() => startCall(otherMember.user_id, 'voice', threadId)}>
@@ -237,20 +198,6 @@ const ChatView = () => {
       )}
 
       <MessageInput onSendMessage={handleSendMessage} disabled={isSending} threadId={threadId} />
-      <input type="file" onChange={handleFileChange} />
-      <button onClick={handleSendMessage}>Send Message</button>
-
-      {isRecording ? (
-        <button onClick={stopRecording}>Stop Recording</button>
-      ) : (
-        <button onClick={startRecording}>Record</button>
-      )}
-      {audioBlob && (
-        <div>
-          <audio ref={audioRef} controls src={URL.createObjectURL(audioBlob)} />
-          <button onClick={sendAudioMessage}>Send Message</button>
-        </div>
-      )}
     </div>
   )
 }

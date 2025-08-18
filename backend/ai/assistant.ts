@@ -17,10 +17,13 @@ import {
 } from "../shared/error-handling";
 import { validateId, ProductionValidator, CommonSchemas } from "../shared/validation";
 import { DatabaseManager } from "../shared/database-optimization";
+import { InMemoryCache, generateCacheKey } from "../shared/cache";
+import { DEFAULT_USER_ID } from "../shared/constants";
 
 const openAIKey = secret("OPENROUTER_API_KEY");
 const dbManager = DatabaseManager.getInstance();
 const validator = ProductionValidator.getInstance();
+const aiCache = new InMemoryCache<string>(3600); // Cache for 1 hour
 
 // Circuit breaker for AI API calls
 const aiCircuitBreaker = new CircuitBreaker(5, 60000); // 5 failures, 1 minute timeout
@@ -49,6 +52,13 @@ interface ChatRequest {
   conversation_id?: string;
   context_type?: string;
   context_data?: Record<string, any>;
+}
+
+interface AnalyzeFileRequest {
+  file: File;
+  message?: string;
+  conversation_id?: string;
+  context_type?: string;
 }
 
 export interface StreamMessage {
@@ -80,7 +90,7 @@ export const chat = api.streamOut<ChatRequest, StreamMessage>(
       const sanitizedReq = sanitizeInput(validatedReq);
       
       const { message, conversation_id, context_type = 'general', context_data = {} } = sanitizedReq;
-      const userId = "default-user"; // Use default user since no auth
+      const userId = DEFAULT_USER_ID; // Use default user since no auth
       const username = "Sacred Seeker"; // Use default username since no auth
 
       let conversation: AIConversation;
@@ -164,30 +174,48 @@ export const chat = api.streamOut<ChatRequest, StreamMessage>(
         `
       );
 
-      // Generate AI response with circuit breaker and streaming
-      const aiResponseContent = await aiCircuitBreaker.execute(() =>
-        generateAIResponse({
-          message,
-          messageHistory,
-          contextType: context_type,
-          contextData: context_data,
-          userPreferences: userPrefs,
-          username: username,
-          isAdmin: userPrefs?.admin_mode_enabled || false,
-          requestId,
-          stream
-        })
-      );
+      const cacheKey = generateCacheKey(`${message}-${context_type}`);
+      const cachedResponse = aiCache.get(cacheKey);
 
-      // Store AI response
-      await dbManager.executeQuery(
-        aiDB,
-        "store_ai_response",
-        () => aiDB.exec`
-          INSERT INTO ai_messages (conversation_id, role, content, metadata)
-          VALUES (${conversation.id}, 'assistant', ${aiResponseContent}, '{}')
-        `
-      );
+      if (cachedResponse) {
+        await stream.send({ type: 'data', payload: cachedResponse });
+        // Log the cached response to the database as well
+        await dbManager.executeQuery(
+          aiDB,
+          "store_ai_response",
+          () => aiDB.exec`
+            INSERT INTO ai_messages (conversation_id, role, content, metadata)
+            VALUES (${conversation.id}, 'assistant', ${cachedResponse}, '{"cached": true}')
+          `
+        );
+      } else {
+        // Generate AI response with circuit breaker and streaming
+        const aiResponseContent = await aiCircuitBreaker.execute(() =>
+          generateAIResponse({
+            message,
+            messageHistory,
+            contextType: context_type,
+            contextData: context_data,
+            userPreferences: userPrefs,
+            username: username,
+            isAdmin: userPrefs?.admin_mode_enabled || false,
+            requestId,
+            stream
+          })
+        );
+
+        aiCache.set(cacheKey, aiResponseContent);
+
+        // Store AI response
+        await dbManager.executeQuery(
+          aiDB,
+          "store_ai_response",
+          () => aiDB.exec`
+            INSERT INTO ai_messages (conversation_id, role, content, metadata)
+            VALUES (${conversation.id}, 'assistant', ${aiResponseContent}, '{}')
+          `
+        );
+      }
 
       // Update conversation timestamp
       await dbManager.executeQuery(
@@ -210,6 +238,158 @@ export const chat = api.streamOut<ChatRequest, StreamMessage>(
   }
 );
 
+// Analyzes a file with AI.
+export const analyzeFile = api.streamOut<AnalyzeFileRequest, StreamMessage>(
+  { expose: true, path: "/ai/analyzeFile" },
+  async (req, stream) => {
+    const requestId = generateRequestId();
+
+    try {
+      // Security and validation
+      validateRequest(req);
+      rateLimit(`ai_analyzeFile_default-user`);
+
+      // Since we are dealing with a file, we can't just use the standard validator.
+      // We will manually handle the data.
+      const { file, message = 'Analyze this file.', conversation_id, context_type = 'file_analysis' } = req;
+      const userId = DEFAULT_USER_ID;
+      const username = "Sacred Seeker";
+
+      let conversation: AIConversation;
+
+      if (conversation_id) {
+        validateId(conversation_id, "conversation_id");
+        const existingConversation = await dbManager.executeQuery(
+          aiDB,
+          "get_conversation",
+          () => aiDB.queryRow<AIConversation>`
+            SELECT id, user_id, title, context_type, created_at, updated_at
+            FROM ai_conversations
+            WHERE id = ${conversation_id} AND user_id = ${userId}
+          `
+        );
+        if (!existingConversation) throw APIError.notFound("conversation not found");
+        conversation = existingConversation;
+      } else {
+        const title = `File Analysis: ${file.name}`;
+        const newConversation = await dbManager.executeQuery(
+          aiDB,
+          "create_conversation",
+          () => aiDB.queryRow<AIConversation>`
+            INSERT INTO ai_conversations (user_id, title, context_type)
+            VALUES (${userId}, ${title}, ${context_type})
+            RETURNING id, user_id, title, context_type, created_at, updated_at
+          `
+        );
+        if (!newConversation) throw APIError.internal("failed to create conversation");
+        conversation = newConversation;
+      }
+
+      await stream.send({ type: 'conversation', payload: conversation });
+
+      const fileContent = await file.text();
+      const fullMessage = `${message}\n\n--- File Content ---\n${fileContent}`;
+
+      // Get user preferences
+      const userPrefs = await dbManager.executeQuery(
+        aiDB,
+        "get_user_preferences",
+        () => aiDB.queryRow<{
+          assistant_personality: string;
+          preferred_response_style: string;
+          admin_mode_enabled: boolean;
+        }>`
+          SELECT assistant_personality, preferred_response_style, admin_mode_enabled
+          FROM ai_user_preferences
+          WHERE user_id = ${userId}
+        `
+      );
+
+      // Get conversation history
+      const messageHistory = await dbManager.executeQuery(
+        aiDB,
+        "get_message_history",
+        () => aiDB.queryAll<AIMessage>`
+          SELECT id, conversation_id, role, content, metadata, created_at
+          FROM ai_messages
+          WHERE conversation_id = ${conversation.id}
+          ORDER BY created_at ASC
+          LIMIT 20
+        `
+      );
+
+      // Store user message
+      await dbManager.executeQuery(
+        aiDB,
+        "store_user_message",
+        () => aiDB.exec`
+          INSERT INTO ai_messages (conversation_id, role, content, metadata)
+          VALUES (${conversation.id}, 'user', ${fullMessage}, ${JSON.stringify({ file_name: file.name, file_size: file.size })})
+        `
+      );
+
+      const cacheKey = generateCacheKey(`${fullMessage}-${contextType}`);
+      const cachedResponse = aiCache.get(cacheKey);
+
+      if (cachedResponse) {
+        await stream.send({ type: 'data', payload: cachedResponse });
+        await dbManager.executeQuery(
+          aiDB,
+          "store_ai_response",
+          () => aiDB.exec`
+            INSERT INTO ai_messages (conversation_id, role, content, metadata)
+            VALUES (${conversation.id}, 'assistant', ${cachedResponse}, '{"cached": true}')
+          `
+        );
+      } else {
+        const aiResponseContent = await aiCircuitBreaker.execute(() =>
+          generateAIResponse({
+            message: fullMessage,
+            messageHistory,
+            contextType,
+            contextData: { file_name: file.name },
+            userPreferences: userPrefs,
+            username: username,
+            isAdmin: userPrefs?.admin_mode_enabled || false,
+            requestId,
+            stream
+          })
+        );
+
+        aiCache.set(cacheKey, aiResponseContent);
+
+        // Store AI response
+        await dbManager.executeQuery(
+          aiDB,
+          "store_ai_response",
+          () => aiDB.exec`
+            INSERT INTO ai_messages (conversation_id, role, content, metadata)
+            VALUES (${conversation.id}, 'assistant', ${aiResponseContent}, '{}')
+          `
+        );
+      }
+
+      // Update conversation timestamp
+      await dbManager.executeQuery(
+        aiDB,
+        "update_conversation_timestamp",
+        () => aiDB.exec`
+          UPDATE ai_conversations
+          SET updated_at = NOW()
+          WHERE id = ${conversation.id}
+        `
+      );
+
+      await stream.send({ type: 'end', payload: 'Stream ended' });
+
+    } catch (error) {
+      const err = error as Error;
+      await stream.send({ type: 'error', payload: err.message });
+      handleModuleError("ai", "analyzeFile", error, requestId);
+    }
+  }
+);
+
 // Retrieves all conversations for the current user.
 export const listConversations = api<void, ListConversationsResponse>(
   { expose: true, method: "GET", path: "/ai/conversations" },
@@ -219,7 +399,7 @@ export const listConversations = api<void, ListConversationsResponse>(
     try {
       rateLimit(`ai_list_conversations_default-user`);
       
-      const userId = "default-user"; // Use default user since no auth
+      const userId = DEFAULT_USER_ID; // Use default user since no auth
 
       return await measurePerformance("ai_list_conversations", async () => {
         const conversations = await dbManager.executeQuery(
@@ -252,7 +432,7 @@ export const getConversation = api<GetConversationParams, AIConversation>(
       validateId(id, "conversation_id");
       rateLimit(`ai_get_conversation_default-user`);
       
-      const userId = "default-user"; // Use default user since no auth
+      const userId = DEFAULT_USER_ID; // Use default user since no auth
 
       return await measurePerformance("ai_get_conversation", async () => {
         const conversation = await dbManager.executeQuery(
@@ -301,7 +481,7 @@ export const deleteConversation = api<GetConversationParams, void>(
       validateId(id, "conversation_id");
       rateLimit(`ai_delete_conversation_default-user`);
       
-      const userId = "default-user"; // Use default user since no auth
+      const userId = DEFAULT_USER_ID; // Use default user since no auth
 
       await measurePerformance("ai_delete_conversation", async () => {
         await dbManager.executeQuery(
@@ -460,6 +640,16 @@ You are currently providing meditation guidance. Help the user:
 - Overcome meditation challenges
 - Deepen their practice
 - Integrate meditation insights into daily life`;
+      break;
+
+    case 'dream':
+      contextSpecificPrompt = `
+You are currently assisting with dream analysis. Help the user:
+- Interpret the symbols and themes in their dreams
+- Connect dream content to their waking life
+- Explore the emotional landscape of their dreams
+- Offer psychological and spiritual perspectives on their dream
+- Suggest ways to work with their dreams for personal growth`;
       break;
 
     case 'codex':

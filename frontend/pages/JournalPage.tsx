@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { BookOpen, Plus, Edit, Trash2, Save, X, AlertCircle } from 'lucide-react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { BookOpen, Plus, Edit, Trash2, Save, X, AlertCircle, Bot } from 'lucide-react';
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
@@ -20,6 +20,9 @@ export default function JournalPage() {
   const [editingEntry, setEditingEntry] = useState<any>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
+  const [insightsEntry, setInsightsEntry] = useState<any>(null);
+  const [insights, setInsights] = useState('');
+  const [isGettingInsights, setIsGettingInsights] = useState(false);
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const { isHealthy, isDegraded } = useModuleStatus('journal');
@@ -132,9 +135,40 @@ export default function JournalPage() {
     });
   };
 
-  const handleDeleteEntry = (id: string) => {
+  const handleDeleteEntry = (id:string) => {
     if (confirm('Are you sure you want to delete this journal entry?')) {
       deleteEntryMutation.mutate(id);
+    }
+  };
+
+  const handleGetInsights = async (entry: any) => {
+    setInsightsEntry(entry);
+    setInsights('');
+    setIsGettingInsights(true);
+
+    try {
+      const stream = journalClient.getJournalEntryInsights({ id: entry.id });
+      for await (const chunk of stream) {
+        if (chunk.type === 'data') {
+          setInsights(prev => prev + chunk.payload);
+        } else if (chunk.type === 'error') {
+          toast({
+            title: 'Error',
+            description: `Failed to get insights: ${chunk.payload}`,
+            variant: 'destructive',
+          });
+          break;
+        }
+      }
+    } catch (error) {
+      console.error('Failed to get insights:', error);
+      toast({
+        title: 'Error',
+        description: 'An unexpected error occurred while getting insights.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsGettingInsights(false);
     }
   };
 
@@ -224,7 +258,7 @@ export default function JournalPage() {
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {journalEntries?.entries.map((entry) => (
-          <Card key={entry.id} className="border-green-200 hover:shadow-md transition-shadow">
+          <Card key={entry.id} className="border-green-200 hover:shadow-md transition-shadow" data-testid="journal-card">
             <CardHeader>
               <div className="flex items-start justify-between">
                 <div className="flex-1">
@@ -259,9 +293,37 @@ export default function JournalPage() {
             <CardContent>
               <p className="text-gray-700 leading-relaxed line-clamp-4">{entry.content}</p>
             </CardContent>
+            <CardFooter>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleGetInsights(entry)}
+                disabled={!isHealthy && !isDegraded}
+              >
+                <Bot className="w-4 h-4 mr-2" />
+                Analyze with Aether
+              </Button>
+            </CardFooter>
           </Card>
         ))}
       </div>
+
+      <Dialog open={!!insightsEntry} onOpenChange={() => setInsightsEntry(null)}>
+        <DialogContent className="max-w-2xl" data-testid="insights-modal">
+          <DialogHeader>
+            <DialogTitle>AI Insights for "{insightsEntry?.title}"</DialogTitle>
+          </DialogHeader>
+          <div className="prose max-w-none">
+            {isGettingInsights && !insights ? (
+              <div className="flex items-center justify-center p-8">
+                <Loader2 className="w-8 h-8 animate-spin" />
+              </div>
+            ) : (
+              <p>{insights}</p>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {(!journalEntries?.entries || journalEntries.entries.length === 0) && (
         <Card className="border-dashed border-2 border-gray-300">

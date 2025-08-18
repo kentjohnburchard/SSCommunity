@@ -1,6 +1,7 @@
 import { api, APIError } from "encore.dev/api";
 import { db } from "./db";
 import type { Thread } from "./types";
+import { DEFAULT_USER_ID } from "../shared/constants";
 
 interface ListThreadsResponse {
   threads: Thread[];
@@ -10,7 +11,7 @@ interface ListThreadsResponse {
 export const listThreads = api<void, ListThreadsResponse>(
   { expose: true, method: "GET", path: "/messenger/threads" },
   async () => {
-    const userId = "00000000-0000-0000-0000-000000000000"; // default user
+    const userId = DEFAULT_USER_ID; // default user
 
     const threads = await db.rawQueryAll<Thread>`
       WITH last_messages AS (
@@ -58,7 +59,7 @@ export const listThreads = api<void, ListThreadsResponse>(
 export const get = api<{ threadId: string }, { thread: Thread }>(
   { expose: true, method: "GET", path: "/messenger/threads/:threadId" },
   async ({ threadId }) => {
-    const userId = "00000000-0000-0000-0000-000000000000"; // default user
+    const userId = DEFAULT_USER_ID; // default user
     const thread = await db.rawQueryRow<Thread>`
       SELECT
         t.id,
@@ -96,7 +97,7 @@ interface StartThreadRequest {
 export const start = api<StartThreadRequest, { threadId: string }>(
   { expose: true, method: "POST", path: "/messenger/threads" },
   async ({ memberIds, title }) => {
-    const createdBy = "00000000-0000-0000-0000-000000000000"; // default user
+    const createdBy = DEFAULT_USER_ID; // default user
     const allMemberIds = Array.from(new Set([...memberIds, createdBy]));
     const isGroup = allMemberIds.length > 2;
 
@@ -156,7 +157,7 @@ export const addMembers = api<{ threadId: string; userIds: string[] }, void>(
 export const leave = api<{ threadId: string }, void>(
   { expose: true, method: "DELETE", path: "/messenger/threads/:threadId/members/self" },
   async ({ threadId }) => {
-    const userId = "00000000-0000-0000-0000-000000000000"; // default user
+    const userId = DEFAULT_USER_ID; // default user
     await db.exec`
       DELETE FROM thread_members
       WHERE thread_id = ${threadId} AND user_id = ${userId}
