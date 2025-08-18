@@ -2,9 +2,26 @@ import { api, APIError } from "encore.dev/api";
 import { db } from "./db";
 import { broadcastToThread } from "./stream";
 import type { Message, MessageContent } from "./types";
+import { createClient } from '@supabase/supabase-js';
+import { secret } from 'encore.dev/config';
+import { v4 as uuidv4 } from 'uuid';
+import path from 'path';
+import { DEFAULT_USER_ID } from "../shared/constants";
+
+const supabaseUrl = secret('SUPABASE_URL');
+const supabaseServiceRoleKey = secret('SUPABASE_SERVICE_ROLE_KEY');
+
+let supabase;
+function getSupabaseClient() {
+  if (!supabase) {
+    supabase = createClient(supabaseUrl(), supabaseServiceRoleKey());
+  }
+  return supabase;
+}
 
 interface ListMessagesRequest {
   threadId: string;
+  search?: string;
 }
 
 interface ListMessagesResponse {
@@ -14,8 +31,8 @@ interface ListMessagesResponse {
 // Lists messages for a thread.
 export const listMessages = api<ListMessagesRequest, ListMessagesResponse>(
   { expose: true, method: "GET", path: "/messenger/threads/:threadId/messages" },
-  async ({ threadId }) => {
-    const messages = await db.rawQueryAll<Message>`
+  async ({ threadId, search }) => {
+    let query = `
       SELECT
         m.id, m.thread_id, m.sender_id, m.body, m.content, m.created_at, m.edited_at, m.reply_to_id,
         row_to_json(s) as sender,
@@ -31,10 +48,21 @@ export const listMessages = api<ListMessagesRequest, ListMessagesResponse>(
         ) as reply_to
       FROM messages m
       JOIN social_profiles s ON m.sender_id = s.user_id
-      WHERE m.thread_id = ${threadId}
+      WHERE m.thread_id = $1
+    `;
+    const params: any[] = [threadId];
+
+    if (search) {
+      query += ` AND to_tsvector('english', m.body) @@ plainto_tsquery('english', $2)`;
+      params.push(search);
+    }
+
+    query += `
       ORDER BY m.created_at ASC
       LIMIT 100
     `;
+
+    const messages = await db.rawQueryAll<Message>(query, ...params);
     return { messages };
   }
 );
@@ -54,7 +82,7 @@ interface SendMessageResponse {
 export const send = api<SendMessageRequest, SendMessageResponse>(
   { expose: true, method: "POST", path: "/messenger/messages" },
   async (req) => {
-    const senderId = "00000000-0000-0000-0000-000000000000"; // default user
+    const senderId = DEFAULT_USER_ID; // default user
 
     const message = await db.queryRow<Message>`
       INSERT INTO messages (thread_id, sender_id, body, content, reply_to_id)
@@ -86,7 +114,7 @@ interface EditMessageRequest {
 export const edit = api<EditMessageRequest, { message: Message }>(
   { expose: true, method: "PUT", path: "/messenger/messages/:messageId" },
   async ({ messageId, body, content }) => {
-    const senderId = "00000000-0000-0000-0000-000000000000"; // default user
+    const senderId = DEFAULT_USER_ID; // default user
 
     const message = await db.queryRow<Message>`
       UPDATE messages
@@ -115,7 +143,7 @@ export const edit = api<EditMessageRequest, { message: Message }>(
 export const del = api<{ messageId: string }, void>(
   { expose: true, method: "DELETE", path: "/messenger/messages/:messageId" },
   async ({ messageId }) => {
-    const senderId = "00000000-0000-0000-0000-000000000000"; // default user
+    const senderId = DEFAULT_USER_ID; // default user
 
     const res = await db.queryRow<{ thread_id: string }>`
       DELETE FROM messages
@@ -136,11 +164,44 @@ export const del = api<{ messageId: string }, void>(
 export const markAsRead = api<{ threadId: string }, void>(
   { expose: true, method: "POST", path: "/messenger/threads/:threadId/read" },
   async ({ threadId }) => {
-    const userId = "00000000-0000-0000-0000-000000000000"; // default user
+    const userId = DEFAULT_USER_ID; // default user
     await db.exec`
       UPDATE thread_members
       SET last_read_at = NOW()
       WHERE thread_id = ${threadId} AND user_id = ${userId}
     `;
+  }
+);
+
+interface GetUploadUrlRequest {
+  filename: string;
+  contentType: string;
+}
+
+interface GetUploadUrlResponse {
+  uploadUrl: string;
+  publicUrl: string;
+}
+
+export const getUploadUrl = api<GetUploadUrlRequest, GetUploadUrlResponse>(
+  { expose: true, method: 'POST', path: '/messenger/upload-url' },
+  async ({ filename, contentType }) => {
+    const supabase = getSupabaseClient();
+    const bucket = 'messenger-files';
+
+    const fileExtension = path.extname(filename);
+    const filePath = `public/${uuidv4()}${fileExtension}`;
+
+    const { data, error } = await supabase.storage
+      .from(bucket)
+      .createSignedUploadUrl(filePath);
+
+    if (error) {
+      throw new APIError(500, `Failed to create signed upload URL: ${error.message}`);
+    }
+
+    const { data: { publicUrl } } = supabase.storage.from(bucket).getPublicUrl(filePath);
+
+    return { uploadUrl: data.signedUrl, publicUrl };
   }
 );

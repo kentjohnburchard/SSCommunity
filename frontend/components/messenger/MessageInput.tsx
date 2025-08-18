@@ -1,5 +1,5 @@
 import { useState, useRef } from 'react'
-import { Send, Paperclip, Smile } from 'lucide-react'
+import { Send, Paperclip, Smile, Mic } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { usePresence } from '../../hooks/usePresence'
@@ -18,6 +18,8 @@ export default function MessageInput({ onSendMessage, disabled, threadId }: Mess
   const [attachments, setAttachments] = useState<any[]>([])
   const [isUploading, setIsUploading] = useState(false)
   const [showVigilPicker, setShowVigilPicker] = useState(false)
+  const [isRecording, setIsRecording] = useState(false)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const { setTyping } = usePresence(threadId)
 
@@ -102,6 +104,34 @@ export default function MessageInput({ onSendMessage, disabled, threadId }: Mess
     setAttachments(prev => prev.filter((_, i) => i !== index))
   }
 
+  const handleAudioRecording = async () => {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop()
+      setIsRecording(false)
+    } else {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        const mediaRecorder = new MediaRecorder(stream)
+        mediaRecorderRef.current = mediaRecorder
+
+        const chunks: BlobPart[] = []
+        mediaRecorder.ondataavailable = (event) => chunks.push(event.data)
+
+        mediaRecorder.onstop = () => {
+          const audioBlob = new Blob(chunks, { type: 'audio/ogg; codecs=opus' })
+          const audioFile = new File([audioBlob], 'voice-message.ogg', { type: 'audio/ogg' })
+          handleFileUpload([audioFile] as any)
+          stream.getTracks().forEach(track => track.stop());
+        }
+
+        mediaRecorder.start()
+        setIsRecording(true)
+      } catch (error) {
+        console.error('Failed to start audio recording:', error)
+      }
+    }
+  }
+
   return (
     <div className="border-t border-purple-500/20 p-4 bg-black/20">
       {attachments.length > 0 && (
@@ -160,6 +190,16 @@ export default function MessageInput({ onSendMessage, disabled, threadId }: Mess
             className="text-gray-400 hover:text-white"
           >
             <Paperclip className="w-4 h-4" />
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={handleAudioRecording}
+            disabled={disabled}
+            className={`text-gray-400 hover:text-white ${isRecording ? 'text-red-500' : ''}`}
+          >
+            <Mic className="w-4 h-4" />
           </Button>
 
           <VigilPicker
